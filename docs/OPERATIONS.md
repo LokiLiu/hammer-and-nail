@@ -15,6 +15,36 @@
 
 ## Monitoring
 
+### Frailbox Legacy Logger Rotation
+
+Frailbox still uses the legacy C logger for several runtime paths. By default,
+`LOG_FILE` keeps the previous append-only behavior. File rotation is opt-in.
+
+Set `LOG_ROTATE_MAX_BYTES` to rotate the active `LOG_FILE` before the next log
+write would exceed the configured size. The value accepts raw bytes plus `K` or
+`M` suffixes, such as `LOG_ROTATE_MAX_BYTES=10M`.
+
+`LOG_ROTATE_FILES` controls retained rotated files and defaults to `3` when
+rotation is enabled. Rotated files use numeric suffixes:
+
+```text
+frailbox.log
+frailbox.log.1
+frailbox.log.2
+frailbox.log.3
+```
+
+Example local configuration:
+
+```sh
+LOG_FILE=/var/log/frailbox/frailbox.log
+LOG_ROTATE_MAX_BYTES=10M
+LOG_ROTATE_FILES=3
+```
+
+If `LOG_ROTATE_MAX_BYTES` is unset or `0`, rotation remains disabled and the
+logger preserves the existing append-only behavior.
+
 ### Health Check Endpoints
 
 Each service exposes a health check endpoint:

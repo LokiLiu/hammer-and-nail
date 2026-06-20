@@ -47,6 +47,9 @@
 #include <sys/time.h>
 #include <unistd.h>
 #include <errno.h>
+#include <limits.h>
+#include <stdint.h>
+#include <sys/stat.h>
 
 #include "../include/logger.h" /* This header doesn't exist yet. TODO: Create it. */
 
@@ -128,6 +131,9 @@ static int g_log_level = DEFAULT_LOG_LEVEL;
  * TODO: Add automatic log file reopening after SIGHUP.
  */
 static FILE *g_log_file = NULL;
+static char g_log_file_path[PATH_MAX];
+static size_t g_log_rotate_max_bytes = 0;
+static int g_log_rotate_files = 3;
 
 /**
  * Whether to include timestamps in log output.
@@ -180,6 +186,126 @@ static pid_t g_pid = 0;
 /* ------------------------------------------------------------------ */
 /* INTERNAL HELPERS                                                    */
 /* ------------------------------------------------------------------ */
+
+static size_t parse_size_env(const char *value)
+{
+    char *end = NULL;
+    unsigned long long parsed;
+
+    if (value == NULL || *value == '\0') {
+        return 0;
+    }
+
+    errno = 0;
+    parsed = strtoull(value, &end, 10);
+    if (errno != 0 || end == value) {
+        return 0;
+    }
+
+    while (*end == ' ' || *end == '\t') {
+        end++;
+    }
+
+    if (*end == 'k' || *end == 'K') {
+        parsed *= 1024ULL;
+        end++;
+    } else if (*end == 'm' || *end == 'M') {
+        parsed *= 1024ULL * 1024ULL;
+        end++;
+    }
+
+    if (*end == 'b' || *end == 'B') {
+        end++;
+    }
+
+    if (*end != '\0') {
+        return 0;
+    }
+
+    if (parsed > (unsigned long long)SIZE_MAX) {
+        return 0;
+    }
+    return (size_t)parsed;
+}
+
+static int parse_positive_int_env(const char *value, int fallback)
+{
+    char *end = NULL;
+    long parsed;
+
+    if (value == NULL || *value == '\0') {
+        return fallback;
+    }
+
+    errno = 0;
+    parsed = strtol(value, &end, 10);
+    if (errno != 0 || end == value || *end != '\0' || parsed < 1 || parsed > 99) {
+        return fallback;
+    }
+    return (int)parsed;
+}
+
+static long long get_log_file_size(void)
+{
+    struct stat st;
+
+    if (g_log_file_path[0] == '\0') {
+        return -1;
+    }
+
+    if (stat(g_log_file_path, &st) != 0) {
+        return -1;
+    }
+    return (long long)st.st_size;
+}
+
+static void rotate_log_file_if_needed(size_t pending_bytes)
+{
+    long long current_size;
+
+    if (g_log_rotate_max_bytes == 0 ||
+        g_log_file == NULL ||
+        g_log_file == stderr ||
+        g_log_file_path[0] == '\0') {
+        return;
+    }
+
+    current_size = get_log_file_size();
+    if (current_size < 0 ||
+        (unsigned long long)current_size + pending_bytes <= g_log_rotate_max_bytes) {
+        return;
+    }
+
+    fflush(g_log_file);
+    fclose(g_log_file);
+    g_log_file = NULL;
+
+    for (int i = g_log_rotate_files; i >= 1; i--) {
+        char src[PATH_MAX];
+        char dst[PATH_MAX];
+
+        if (i == g_log_rotate_files) {
+            snprintf(dst, sizeof(dst), "%s.%d", g_log_file_path, i);
+            remove(dst);
+        }
+
+        if (i == 1) {
+            snprintf(src, sizeof(src), "%s", g_log_file_path);
+        } else {
+            snprintf(src, sizeof(src), "%s.%d", g_log_file_path, i - 1);
+        }
+        snprintf(dst, sizeof(dst), "%s.%d", g_log_file_path, i);
+        rename(src, dst);
+    }
+
+    g_log_file = fopen(g_log_file_path, "a");
+    if (g_log_file == NULL) {
+        fprintf(stderr, "Failed to reopen rotated log file '%s': %s\n",
+                g_log_file_path, strerror(errno));
+        g_log_file = stderr;
+        g_log_file_path[0] = '\0';
+    }
+}
 
 /**
  * Gets the current time as a struct tm. Thread-safe.
@@ -377,16 +503,28 @@ int log_init(void)
 
     const char *env_log_file = getenv("LOG_FILE");
     if (env_log_file != NULL && strlen(env_log_file) > 0) {
+        strncpy(g_log_file_path, env_log_file, sizeof(g_log_file_path) - 1);
+        g_log_file_path[sizeof(g_log_file_path) - 1] = '\0';
         g_log_file = fopen(env_log_file, "a");
         if (g_log_file == NULL) {
             fprintf(stderr, "Failed to open log file '%s': %s\n",
                     env_log_file, strerror(errno));
             /* Fall back to stderr */
             g_log_file = stderr;
+            g_log_file_path[0] = '\0';
         }
     } else {
         g_log_file = stderr;
+        g_log_file_path[0] = '\0';
     }
+
+    const char *env_rotate_max = getenv("LOG_ROTATE_MAX_BYTES");
+    if (env_rotate_max != NULL) {
+        g_log_rotate_max_bytes = parse_size_env(env_rotate_max);
+    }
+
+    const char *env_rotate_files = getenv("LOG_ROTATE_FILES");
+    g_log_rotate_files = parse_positive_int_env(env_rotate_files, g_log_rotate_files);
 
     const char *env_module = getenv("LOG_MODULE");
     if (env_module != NULL) {
@@ -443,6 +581,23 @@ int log_get_level(void)
     level = g_log_level;
     pthread_mutex_unlock(&log_mutex);
     return level;
+}
+
+/**
+ * Sets log rotation at runtime. A max_bytes value of 0 disables rotation.
+ */
+void log_set_rotation(size_t max_bytes, int max_files)
+{
+    pthread_mutex_lock(&log_mutex);
+    g_log_rotate_max_bytes = max_bytes;
+    if (max_files < 1) {
+        max_files = 1;
+    }
+    if (max_files > 99) {
+        max_files = 99;
+    }
+    g_log_rotate_files = max_files;
+    pthread_mutex_unlock(&log_mutex);
 }
 
 /**
@@ -527,6 +682,7 @@ void log_message(int level, const char *file, int line, const char *fmt, ...)
 
     /* Write to output */
     if (g_log_file != NULL) {
+        rotate_log_file_if_needed(strlen(buffer));
         fputs(buffer, g_log_file);
         fflush(g_log_file);
     } else {
@@ -554,6 +710,7 @@ void log_shutdown(void)
         fflush(g_log_file);
         fclose(g_log_file);
         g_log_file = NULL;
+        g_log_file_path[0] = '\0';
     }
 
     g_log_level = LOG_LEVEL_NONE;

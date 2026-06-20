@@ -200,6 +200,11 @@ extern "C" {
  *   LOG_MODULE       - Module name for log prefix
  *   LOG_SOURCE_INFO  - Include source file/line in logs (0 or 1)
  *   LOG_NO_TIMESTAMPS - Disable timestamps (0 or 1)
+ *   LOG_ROTATE_MAX_BYTES - Rotate LOG_FILE once the next write would exceed
+ *                          this size. Supports raw bytes, K, or M suffixes.
+ *                          Unset or 0 disables rotation.
+ *   LOG_ROTATE_FILES - Number of rotated files to keep when rotation is
+ *                      enabled. Defaults to 3.
  *
  * Configuration is read ONCE during initialization. Changes to
  * environment variables after initialization are NOT picked up.
@@ -228,6 +233,18 @@ void log_set_level(int level);
  * @return Current log level
  */
 int log_get_level(void);
+
+/**
+ * Configure file rotation at runtime.
+ *
+ * Rotation is only active when logging to LOG_FILE or another configured
+ * log file path. A max_bytes value of 0 disables rotation and preserves
+ * append-only behavior. max_files is clamped to the range 1..99.
+ *
+ * @param max_bytes Maximum active log file size before rotation
+ * @param max_files Number of rotated files to retain
+ */
+void log_set_rotation(size_t max_bytes, int max_files);
 
 /**
  * Log a formatted message at the specified level.
